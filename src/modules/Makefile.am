@@ -121,6 +121,10 @@ EXTRA_libmods_la_SOURCES = \
 	slurm.c \
 	torque.c \
 	jhinno.c \
+	jhinno_priv.h \
+	jhinno_exec.c \
+	jhinno_parse.c \
+	jhinno_exclude.c \
 	dshgroup.c \
 	netgroup.c \
 	xcpucmd.c \
@@ -163,7 +167,7 @@ dshgroup_la_SOURCES =     dshgroup.c
 dshgroup_la_LDFLAGS =     $(MODULE_FLAGS) 
 netgroup_la_SOURCES =     netgroup.c 
 netgroup_la_LDFLAGS =     $(MODULE_FLAGS) 
-jhinno_la_SOURCES =       jhinno.c
+jhinno_la_SOURCES =       jhinno.c jhinno_exec.c jhinno_parse.c jhinno_exclude.c jhinno_priv.h
 jhinno_la_LDFLAGS =       $(MODULE_FLAGS)
 
 $(VERSION_SCRIPT) : 

@@ -18,12 +18,14 @@ check_SCRIPTS = \
     t1001-genders.sh \
     t1002-dshgroup.sh \
     t1003-slurm.sh \
+    t1004-jhinno.sh \
     t2000-exec.sh \
     t2001-ssh.sh \
     t2002-mrsh.sh \
     t5000-dshbak.sh \
     t6036-long-output-lines.sh \
-    t6114-no-newline-corruption.sh
+    t6114-no-newline-corruption.sh \
+    t9001-jhinno-security.sh
 
 TESTS = \
     $(check_SCRIPTS)

@@ -15,6 +15,7 @@ multiple methods for targeting nodes.
 - Use JOBS_JOBID or JH_HOSTS environment variables
 - **NEW: Full resource request string support with select, order, rusage, span segments**
 - NEW: Filter nodes with -F option
+- NEW: Exclude nodes with -X (status family, column condition, or expression)
 - NEW: Conflict detection when using both -j resource string and -F option
 - NEW: Support for waiting jobs (automatically filtered out)
 
@@ -250,6 +251,63 @@ By default, when using -j all (or node group queries), hosts reporting an
 pdsh -j all -J hostname
 ```
 
+-X spec,... (v1.5+)
+
+Exclude hosts by status family, column condition, or resource expression.
+Multiple specs may be comma-separated or given with repeated -X options.
+The spec is matched against the full (untruncated) `jhosts -w` output.
+
+```bash
+# Exclude every closed host (closed, closed_Adm, closed_Cfg, ...)
+pdsh -j all -X closed hostname
+
+# Exclude only one exact status
+pdsh -j all -X closed_Adm hostname
+
+# Exclude busy hosts (any column of jhosts -w works; "-" counts as 0)
+pdsh -j all -X "NJOBS>0" hostname
+pdsh -j all -X "GPUS=0" hostname
+pdsh -j all -X "MAX<64" hostname
+
+# Exclude hosts matching a resource expression (the reverse of -F)
+pdsh -j all -X "select[mem>1000]" hostname
+
+# Combine: comma-separated specs are unioned
+pdsh -j c9A75 -X "closed,NJOBS>0" hostname
+```
+
+Spec shapes:
+
+- `NAME` -- status rule. Matches the exact status or its family prefix:
+  `-X closed` matches `closed` and `closed_*`. `unk`/`unknown` are
+  synonyms (like the default unknown filter).
+- `COLUMN OP VALUE` -- column condition on a `jhosts -w` column
+  (`NJOBS`, `RUN`, `MAX`, `GPUS`, ...). Operators: `>`, `<`, `>=`,
+  `<=`, `=`, `==`, `!=`. Column names are case-insensitive; `-` counts
+  as 0. An unknown column prints a warning and matches nothing.
+- `select[...]` (any resource request string) -- expression rule: runs
+  `jhosts -R "select[..."` and removes the matching hosts.
+
+Notes:
+
+- `-X` applies to every source (-j job ids, groups, `all`, expressions,
+  JOBS_JOBID, JH_HOSTS). For job ids / JH_HOSTS the hosts are looked up
+  with one extra `jhosts -w <hosts>` query so status/column rules can
+  match.
+- `-J` and `-X unknown` cancel out: `-J` keeps unknown hosts, then
+  `-X unknown` removes them again.
+
+### DIAGNOSTICS (v1.5+)
+
+- **Explicit errors**: missing jhosts/jjobs ("command not found or not
+  executable"), nonzero exit status ("jhosts command exited with status
+  N"), and empty results ("no host rows in jhosts output") are reported
+  separately instead of a generic failure.
+- **`-d` debug**: prints every external command the module executes:
+  `pdsh@host: jhinno: exec: jhosts -w c9A75 -R select[mem>1000]`
+- **Summary line**: one stderr line per resolution, e.g.
+  `pdsh@host: jhinno: 12 hosts from all (2 excluded)`.
+
 ### EXAMPLES
 
 ```bash
@@ -282,11 +340,23 @@ pdsh command
 # Combine node groups + filter
 pdsh -j "c9A75,select[mem>1000]" command
 
+# Exclude closed hosts and busy hosts
+pdsh -j all -X "closed,NJOBS>0" command
+
 # Complete resource request with all four segments
 pdsh -j "select[mem>1000] order[rusage:mem] rusage[gpu=2] span[ptile=1]" command
 ```
 
 ## VERSION HISTORY
+
+- **1.5** - Exclusion, diagnostics and mock-based tests
+  - -X option: exclude hosts by status family (-X closed), column
+    condition (-X "NJOBS>0"), or resource expression (-X "select[...]")
+  - Explicit failure diagnostics: missing command, nonzero exit status
+    and empty jhosts output each get their own message
+  - -d prints the exact jjobs/jhosts command lines the module runs
+  - Summary line on stderr: "N hosts from <source> (M excluded)"
+  - t1004/t9001 run mock-based on any machine (no real scheduler needed)
 
 - **1.4** - Security hardening and robustness
   - Commands are executed via fork/execvp (no shell) -- fixes command
@@ -331,7 +401,8 @@ pdsh -j "select[mem>1000] order[rusage:mem] rusage[gpu=2] span[ptile=1]" command
 
 ## FILES
 
-- src/modules/jhinno.c - Module source code
+- src/modules/jhinno.c, jhinno_exec.c, jhinno_parse.c,
+  jhinno_exclude.c, jhinno_priv.h - Module source code
 - README.jhinno - This file
 
 ## SEE ALSO

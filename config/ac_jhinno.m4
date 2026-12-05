@@ -39,6 +39,8 @@ AC_DEFUN([AC_JHINNO],
      else
         ac_have_jhinno=yes
         AC_ADD_STATIC_MODULE("jhinno")
+        dnl companion compilation units of the jhinno module
+        LIBMODS_OBJS="$LIBMODS_OBJS jhinno_exec.lo jhinno_parse.lo jhinno_exclude.lo"
         AC_DEFINE([HAVE_JHINNO], [1], [Define if you have jhinno.])
      fi
   fi

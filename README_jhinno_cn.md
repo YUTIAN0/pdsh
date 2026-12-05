@@ -12,6 +12,7 @@ pdsh-jhinno 模块为 pdsh 提供了支持，用于连接由 JHINNO（景行）�
 - 支持 JOBS_JOBID 或 JH_HOSTS 环境变量
 - **新增：完整资源请求串支持，包含 select、order、rusage、span 四个段**
 - 新增：-F 选项节点筛选功能
+- 新增：-X 选项节点排除（状态家族、列条件、表达式）
 - 新增：当同时使用 -j 资源串和 -F 选项时的冲突检测
 - 新增：等待作业自动过滤功能
 
@@ -244,6 +245,58 @@ pdsh@host: no remote hosts specified
 pdsh -j all -J hostname
 ```
 
+-X spec,...（v1.5+）
+
+按状态家族、列条件或资源表达式排除节点。多个 spec 可用逗号分隔，或重复使用 -X。
+匹配基于 `jhosts -w` 的完整（未截断）输出。
+
+```bash
+# 排除所有 closed 主机（closed、closed_Adm、closed_Cfg 等）
+pdsh -j all -X closed hostname
+
+# 只排除精确状态
+pdsh -j all -X closed_Adm hostname
+
+# 按列条件排除（jhosts -w 的任意列；"-" 记为 0）
+pdsh -j all -X "NJOBS>0" hostname
+pdsh -j all -X "GPUS=0" hostname
+pdsh -j all -X "MAX<64" hostname
+
+# 排除匹配资源表达式的主机（与 -F 相反）
+pdsh -j all -X "select[mem>1000]" hostname
+
+# 组合：逗号分隔的 spec 取并集
+pdsh -j c9A75 -X "closed,NJOBS>0" hostname
+```
+
+spec 形态：
+
+- `NAME` —— 状态规则。精确匹配，或家族前缀匹配：`-X closed` 匹配 `closed` 与
+  所有 `closed_*`。`unk`/`unknown` 为同义词（与默认 unknown 过滤一致）。
+- `COLUMN OP VALUE` —— 列条件，作用于 `jhosts -w` 的列（`NJOBS`、`RUN`、
+  `MAX`、`GPUS` 等）。运算符：`>`、`<`、`>=`、`<=`、`=`、`==`、`!=`。
+  列名不区分大小写；`-` 记为 0。未知列会告警且不匹配任何主机。
+- `select[...]`（任意资源请求串）—— 表达式规则：执行
+  `jhosts -R "select[..."` 并移除匹配的主机。
+
+说明：
+
+- `-X` 对所有来源生效（-j 作业 ID、组、`all`、表达式、JOBS_JOBID、JH_HOSTS）。
+  对作业 ID / JH_HOSTS 来源，会补一次 `jhosts -w <hosts>` 查询以便状态/列规则
+  匹配。
+- `-J` 与 `-X unknown` 相互抵消：`-J` 保留 unknown 主机后，`-X unknown` 再将其
+  移除。
+
+### 诊断（v1.5+）
+
+- **失败原因明确化**：jhosts/jjobs 不存在（"command not found or not
+  executable"）、非零退出（"jhosts command exited with status N"）、结果为空
+  （"no host rows in jhosts output"）分别给出独立信息，不再笼统报错。
+- **`-d` 调试**：打印模块执行的每条外部命令，如
+  `pdsh@host: jhinno: exec: jhosts -w c9A75 -R select[mem>1000]`。
+- **结果摘要**：每次解析在 stderr 输出一行，如
+  `pdsh@host: jhinno: 12 hosts from all (2 excluded)`。
+
 ### 示例
 
 ```bash
@@ -281,6 +334,14 @@ pdsh -j "select[mem>1000] order[rusage:mem] rusage[gpu=2] span[ptile=1]" command
 ```
 
 ## 版本历史
+
+- **1.5** - 排除、诊断与 mock 测试
+  - 新增 -X 选项：按状态家族（-X closed）、列条件（-X "NJOBS>0"）或资源表达式
+    （-X "select[...]"）排除主机
+  - 失败原因明确化：命令不存在、非零退出、jhosts 输出为空分别给出独立信息
+  - -d 打印模块实际执行的 jjobs/jhosts 命令行
+  - stderr 结果摘要："N hosts from <来源>（M excluded）"
+  - t1004/t9001 全程 mock 化，无需真实调度器即可运行
 
 - **1.4** - 安全加固与健壮性
   - 命令改用 fork/execvp 执行（不经 shell）——修复通过 -j、-F 和 JOBS_JOBID 的命令注入
@@ -320,7 +381,8 @@ pdsh -j "select[mem>1000] order[rusage:mem] rusage[gpu=2] span[ptile=1]" command
 
 ## 文件
 
-- src/modules/jhinno.c - 模块源代码
+- src/modules/jhinno.c、jhinno_exec.c、jhinno_parse.c、
+  jhinno_exclude.c、jhinno_priv.h - 模块源代码
 - README_jhinno_cn.md - 本文件
 
 ## 参见

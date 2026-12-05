@@ -603,6 +603,7 @@ void opt_args(opt_t * opt, int argc, char *argv[])
          *  The following options were handled in opt_args_early() :
          */
         case 'M':
+        case 'd':              /* debug (handled in opt_args_early) */
             break;
 
         /*  Continue processing regular options...

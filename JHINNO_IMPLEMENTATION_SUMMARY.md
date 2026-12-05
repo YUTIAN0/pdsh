@@ -1,6 +1,6 @@
 # JHINNO Module Implementation Summary
 
-> This document reflects jhinno module **v1.4**. For user-facing usage
+> This document reflects jhinno module **v1.5**. For user-facing usage
 > documentation see `README.jhinno` (English) and `README_jhinno_cn.md`
 > (Chinese); this file is the implementation overview.
 
@@ -15,7 +15,9 @@ all-nodes queries and resource request expressions.
 
 ### Files Created/Modified
 
-1. **`src/modules/jhinno.c`** — module source code
+1. **`src/modules/jhinno.c` + `jhinno_exec.c`/`jhinno_parse.c`/
+   `jhinno_exclude.c`/`jhinno_priv.h`** — module source code (split in v1.5,
+   one concern per unit)
    - Job ID, node group, all-nodes and resource-expression queries
    - fork/execvp command execution (no shell involved)
    - Strict input validation for all user-supplied arguments
@@ -70,7 +72,23 @@ pdsh -j all -J hostname
   functional — pdsh's getopt has no long-option support — and was
   replaced by `-J` in v1.4)
 
-### 5. Resource Request Expressions
+### 5. Host Exclusion (-X, v1.5)
+```bash
+pdsh -j all -X closed hostname
+pdsh -j all -X "NJOBS>0" hostname
+pdsh -j all -X "select[mem>1000]" hostname
+pdsh -j c9A75 -X "closed,NJOBS>0" hostname
+```
+- Three spec shapes, detected per comma-separated item:
+  - bare word -> status rule (exact + family: `closed` matches `closed_*`)
+  - `COLUMN OP VALUE` -> numeric column condition on `jhosts -w` output
+  - `select[...]` -> expression rule (jhosts -R match set is subtracted)
+- Applies to every source. Job-id / JH_HOSTS sources get one extra
+  `jhosts -w <hosts>` query so row rules can match.
+- Column rules resolve column indices from the jhosts header (case-
+  insensitive); unknown columns warn once and match nothing.
+
+### 6. Resource Request Expressions
 ```bash
 pdsh -j "select[mem>1000]" hostname
 pdsh -j all -F "select[gpus>0]" hostname
@@ -83,7 +101,7 @@ pdsh -j "c9A75,select[mem>1000]" hostname
 - A standalone expression in `-j` is an all-nodes `-R` query
 - A resource request string may not be combined with `-F` (error)
 
-### 6. Environment Variables
+### 7. Environment Variables
 ```bash
 export JOBS_JOBID=64882        # job id, group, "all" or expression
 export JH_HOSTS="node1 128 node2 256"
@@ -91,7 +109,7 @@ export JH_HOSTS="node1 128 node2 256"
 - JH_HOSTS takes precedence over JOBS_JOBID when both are set and
   neither `-j` was given
 
-### 7. Multiple Sources
+### 8. Multiple Sources
 ```bash
 pdsh -j 64882,c9A75,all hostname
 ```
@@ -102,21 +120,32 @@ pdsh -j 64882,c9A75,all hostname
 ## Architecture
 
 ```
-jhinno module
-├── mod_jhinno_init()          - Module initialization
-├── mod_jhinno_exit()          - Module cleanup
-├── mod_jhinno_wcoll()         - ModReadWcollF callback (returns hostlist_t)
-├── jhinno_process_opt()       - Option processing (-j / -F / -J)
-└── Helpers:
-    ├── _jhinno_wcoll_from_jobid()  - jjobs query + N*host parsing
-    ├── _jhinno_wcoll_jhosts()      - unified jhosts -w [group] [-R expr]
-    ├── _jhinno_parse_jhosts_fp()   - single parser for all jhosts output
-    ├── _jhinno_wcoll_from_jh_hosts() - JH_HOSTS env parsing
-    ├── _popen_argv()/_pclose_argv()  - fork/execvp pipe helpers
-    ├── _jhinno_run_cmd()             - argv builder
-    ├── _validate_string()            - token/expression allowlist
-    ├── _is_resource_request_string() - select[/order[/rusage[/span[ detection
-    └── _is_jobid_numeric()           - numeric job-id detection
+jhinno.c (382 lines)              -- module interface
+├── mod_jhinno_init()/exit()      - lifecycle
+├── mod_jhinno_wcoll()            - ModReadWcollF callback (returns hostlist_t)
+└── jhinno_process_opt()          - option processing (-j / -F / -J / -X)
+
+jhinno_exec.c (270 lines)         -- validation and command execution
+├── jhinno_validate_string()      - token/expression allowlist
+├── jhinno_is_resource_request_string() / jhinno_is_jobid_numeric()
+├── jhinno_popen_argv()/jhinno_pclose_argv()  - fork/execvp pipe helpers
+├── jhinno_run_cmd()/jhinno_run_cmd_argv()    - argv builders
+├── jhinno_debug_cmd()            - -d command tracing
+└── jhinno_split_fields()         - jhosts -w row tokenizer
+
+jhinno_parse.c (395 lines)        -- output parsing and source queries
+├── jhinno_parse_jhosts_fp()      - single parser for all jhosts -w output
+├── jhinno_jhosts_query()/jhinno_wcoll_jhosts()
+├── jhinno_wcoll_from_jobid()     - jjobs query + N*host parsing
+└── jhinno_wcoll_from_jh_hosts()  - JH_HOSTS env parsing
+
+jhinno_exclude.c (482 lines)      -- -X exclusion rules
+├── jhinno_excl_specs_parse()     - spec parsing (status / column / expr)
+├── jhinno_row_excluded()         - row-level status + column evaluation
+├── jhinno_excl_apply_row_rules() - rules for jobid/JH_HOSTS sources
+└── jhinno_excl_apply_exprs()     - expression difference
+
+jhinno_priv.h (98 lines)          -- shared declarations (internal, not installed)
 ```
 
 ### Data Flow
@@ -130,14 +159,26 @@ jhinno module
 6. Output parsed into a hostlist and returned to the framework
 7. pdsh proceeds with command execution
 
-### Unknown-Status Filtering
+### Unknown-Status Filtering and -X Exclusion
 
 When parsing `jhosts -w` output:
-1. Skip the header line
-2. For each data row: take HOST_NAME (first field), then STATUS
-   (second field, via continued strtok)
+1. The header line is used to resolve -X column indices
+2. For each data row: split into fields (HOST_NAME, STATUS, ...)
 3. If STATUS is "unknown"/"unk" and -J was not given, skip the row
-4. Remove duplicates with hostlist_uniq()
+4. If the row matches any -X status/column rule, skip it
+5. Remove duplicates with hostlist_uniq()
+6. After the hostlist is assembled, -X expression rules subtract their
+   `jhosts -R` match set
+
+### Diagnostics (v1.5)
+
+- Missing command, nonzero exit and empty output each get their own
+  message (`command not found or not executable`, `jhosts command exited
+  with status N`, `no host rows in jhosts output`).
+- With `-d`, every executed jhosts/jjobs command line is printed as
+  `jhinno: exec: <argv...>`.
+- A one-line summary is printed on stderr after resolution:
+  `jhinno: N hosts from <source> (M excluded)`.
 
 ## Security Considerations
 
@@ -172,12 +213,14 @@ Do not enable jhinno, slurm and torque simultaneously.
 ./configure --with-jhinno && make
 
 cd tests
-./t1004-jhinno.sh             # integration (needs jjobs/jhosts)
-./t9001-jhinno-security.sh    # security + semantics
+./t1004-jhinno.sh             # functional + diagnostics (mock-based)
+./t9001-jhinno-security.sh    # security + semantics (mock-based)
 ```
 
-Both suites skip when jjobs/jhosts are unavailable (except the
-group-filter semantics cases in t9001, which install their own mock).
+Both suites are mock-based (v1.5): they install their own jhosts/jjobs
+mocks and run on any machine without a real JHINNO scheduler. The mocks
+exercise status filtering, column conditions, expression exclusion and
+the diagnostic messages.
 
 ## Build Instructions
 

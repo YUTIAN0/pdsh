@@ -3,17 +3,37 @@
 #  jhinno module security & robustness tests
 #
 #  Tests command-injection protection and parsing correctness of the
-#  jhinno module.  Requires jjobs/jhosts (real or mock) in PATH.
+#  jhinno module.  Self-contained: installs its own jjobs/jhosts mocks,
+#  so the suite runs on any machine without a real JHINNO scheduler.
 #
 
 test_description="jhinno module security tests"
 
 . ${test_srcdir:-.}/test-lib.sh
 
-if ! command -v jjobs >/dev/null 2>&1 || ! command -v jhosts >/dev/null 2>&1; then
-    echo "jjobs/jhosts not found, skipping jhinno security tests"
-    exit 0
-fi
+# ---------------------------------------------------------------------------
+# Mock bin: minimal jhosts/jhosts so the module can query without a real
+# scheduler.  Prepend to PATH for the whole test.
+# ---------------------------------------------------------------------------
+BASEMOCK="$PWD/.pdsh-basemock"
+mkdir -p "$BASEMOCK"
+
+cat > "$BASEMOCK/jhosts" <<'MOCK'
+#!/bin/bash
+echo "HOST_NAME       STATUS"
+echo "localhost       ok"
+exit 0
+MOCK
+
+cat > "$BASEMOCK/jjobs" <<'MOCK'
+#!/bin/bash
+echo "EXEC_HOST"
+echo "64*localhost"
+exit 0
+MOCK
+
+chmod +x "$BASEMOCK/jhosts" "$BASEMOCK/jjobs"
+export PATH="$BASEMOCK:$PATH"
 
 # ---------------------------------------------------------------------------
 # Helper: verify no marker file was created (injection succeeded if it exists)
@@ -221,6 +241,6 @@ test_expect_success "jhinno: JOBS_JOBID=group -F expr applies filter" '
     esac
 '
 
-rm -rf "$MOCKBIN"
+rm -rf "$MOCKBIN" "$BASEMOCK"
 rm -f "$TMPDIR_INJ_MARKER"
 test_done
