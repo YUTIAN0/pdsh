@@ -232,12 +232,12 @@ pdsh@host: no remote hosts specified
 
 ### 模块选项
 
---jhinno-include-unknown
+-J
 
-默认情况下，使用 -j all 时会排除 UNKNOWN 状态的节点。使用此选项可以包含它们：
+默认情况下，使用 -j all（或节点组查询）时会排除 jhosts 输出中状态为 "unknown" 的节点。使用此选项可以包含它们：
 
 ```bash
-pdsh -j all --jhinno-include-unknown hostname
+pdsh -j all -J hostname
 ```
 
 ### 示例
@@ -278,6 +278,14 @@ pdsh -j "select[mem>1000] order[rusage:mem] rusage[gpu=2] span[ptile=1]" command
 
 ## 版本历史
 
+- **1.4** - 安全加固与健壮性
+  - 命令改用 fork/execvp 执行（不经 shell）——修复通过 -j、-F 和 JOBS_JOBID 的命令注入
+  - 对作业 ID、组名和表达式进行严格输入校验
+  - 修复 read_wcoll 回调签名（原来返回 int，框架期望 hostlist_t）
+  - -J 选项（取代从未生效过的 --jhinno-include-unknown 长选项；pdsh 的 getopt 不支持长选项）
+  - -J 真正过滤 jhosts -w 输出中 STATUS 为 unknown 的主机
+  - 冲突检测扩展到 JOBS_JOBID 资源串 + -F 组合
+
 - **1.3** - 增强 -j 选项，支持完整资源请求串
   - 支持完整的资源请求串：select、order、rusage、span
   - 简化使用方式：pdsh -j "select[mem>1000]"
@@ -295,7 +303,7 @@ pdsh -j "select[mem>1000] order[rusage:mem] rusage[gpu=2] span[ptile=1]" command
   - 支持 -j 作业ID和节点组
   - 支持 -j all
   - JOBS_JOBID 和 JH_HOSTS 环境变量
-  --jhinno-include-unknown 选项
+  - -J include-unknown 选项（长选项形式从未生效，见 1.4）
 
 ## 系统要求
 

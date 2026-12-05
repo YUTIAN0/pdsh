@@ -25,7 +25,7 @@ test_expect_success "jhinno: numeric jobid query" '
     # Get a sample jobid from system
     jobid=$(jjobs | head -1 | awk "{print \$1}")
     if [ -n "$jobid" ] && [[ "$jobid" =~ ^[0-9]+$ ]]; then
-        pdsh -j $jobid -n hostname 2>&1
+        pdsh -j $jobid -N hostname 2>&1
     else
         echo "No valid jobid found, skipping test"
         true
@@ -35,48 +35,61 @@ test_expect_success "jhinno: numeric jobid query" '
 # Test 2: Test with job group if jhosts command works
 test_expect_success "jhinno: job group query" '
     # Try to query all nodes
-    pdsh -j all -n hostname 2>&1 | grep -q "pdsh@"
+    pdsh -j all -N hostname 2>&1 | grep -q "pdsh@"
 '
 
-# Test 3: Test --jhinno-include-unknown option
+# Test 3: Test -J (include unknown status nodes) option
 test_expect_success "jhinno: include unknown nodes option" '
-    pdsh -j all --jhinno-include-unknown -n hostname 2>&1 | grep -q "pdsh@"
+    pdsh -j all -J -N hostname 2>&1 | grep -q "pdsh@"
 '
 
 # Test 4: Test environment variable JOBS_JOBID
 test_expect_success "jhinno: JOBS_JOBID environment variable" '
     # Try to query all nodes via environment variable
-    JOBS_JOBID=all pdsh -n hostname 2>&1 | grep -q "pdsh@"
+    JOBS_JOBID=all pdsh -N hostname 2>&1 | grep -q "pdsh@"
 '
 
 # Test 5: Test with 'all' special value
 test_expect_success "jhinno: all nodes query" '
-    pdsh -j all -n "echo test" 2>&1 | head -5
+    pdsh -j all -N "echo test" 2>&1 | head -5
 '
 
 # Test 6: Verify UNKNOWN nodes are filtered by default
 test_expect_success "jhinno: UNKNOWN nodes filtered by default" '
-    # Get count of all nodes (including UNKNOWN)
-    all_nodes=$(jhosts attrib -w 2>/dev/null | awk "NR>2 {print \$1}" | wc -l)
-    # Get count of normal nodes (excluding UNKNOWN)
-    normal_nodes=$(jhosts attrib -w 2>/dev/null | awk "NR>2 && \$2!=\42UNKNOWN\42 {print \$1}" | wc -l)
-    
-    # Get node count from pdsh -j all
-    pdsh_nodes=$(pdsh -j all -n 2>&1 | grep -c "^.*:" || echo 0)
-    
-    # Count from jjobs should match or be close to normal_nodes
-    echo "All nodes: $all_nodes, Normal nodes: $normal_nodes, pdsh nodes: $pdsh_nodes"
-    test "$pdsh_nodes" -gt 0 -o "$normal_nodes" -eq 0
+    # Count of all nodes from jhosts -w
+    all_nodes=$(jhosts -w 2>/dev/null | awk "NR>1 {print \$1}" | wc -l)
+    # Count of nodes with unknown status
+    unknown_nodes=$(jhosts -w 2>/dev/null | awk "NR>1 && tolower(\$2) ~ /^(unknown|unk)\$/ {print \$1}" | wc -l)
+    # Expected: all minus unknown
+    expected=$((all_nodes - unknown_nodes))
+
+    # pdsh node count from -q output ("-- Target nodes --" section).
+    # -R exec avoids rcmd socket permission issues; -q never connects.
+    pdsh_wcoll=$(pdsh -R exec -j all -q true 2>/dev/null | awk "/-- Target nodes/{getline; print}")
+    pdsh_nodes=0
+    if [ -n "$pdsh_wcoll" ] && [ "$pdsh_wcoll" != "none" ]; then
+        pdsh_nodes=$(echo "$pdsh_wcoll" | tr "," "\n" | grep -c .)
+    fi
+
+    echo "All nodes: $all_nodes, Unknown: $unknown_nodes, expected: $expected, pdsh nodes: $pdsh_nodes"
+    test "$pdsh_nodes" -eq "$expected"
 '
 
-# Test 7: Test with --jhinno-include-unknown (should include more nodes)
+# Test 7: Test with -J (should include unknown nodes)
 test_expect_success "jhinno: include unknown nodes increases count" '
-    # Get count with filter
-    filtered_count=$(pdsh -j all -n 2>&1 | grep -c "^.*:" || echo 0)
-    # Get count without filter
-    all_count=$(pdsh -j all --jhinno-include-unknown -n 2>&1 | grep -c "^.*:" || echo 0)
-    
-    # With --jhinno-include-unknown, we should get >= filtered count
+    _wcoll_count() {
+        local w n
+        w=$(pdsh -R exec "$@" -q true 2>/dev/null | awk "/-- Target nodes/{getline; print}")
+        n=0
+        if [ -n "$w" ] && [ "$w" != "none" ]; then
+            n=$(echo "$w" | tr "," "\n" | grep -c .)
+        fi
+        echo "$n"
+    }
+    filtered_count=$(_wcoll_count -j all)
+    all_count=$(_wcoll_count -j all -J)
+
+    # With -J, we should get >= filtered count
     echo "Filtered: $filtered_count, All: $all_count"
     test "$all_count" -ge "$filtered_count"
 '

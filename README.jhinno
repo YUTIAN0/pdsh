@@ -235,13 +235,13 @@ This is expected - pdsh identifies that no nodes are allocated to this job.
 
 ### MODULE OPTIONS
 
---jhinno-include-unknown
+-J
 
-By default, when using -j all, UNKNOWN status nodes are excluded. Use this option
-to include them:
+By default, when using -j all (or node group queries), hosts reporting an
+"unknown" status in jhosts output are excluded. Use this option to include them:
 
 ```bash
-pdsh -j all --jhinno-include-unknown hostname
+pdsh -j all -J hostname
 ```
 
 ### EXAMPLES
@@ -282,6 +282,17 @@ pdsh -j "select[mem>1000] order[rusage:mem] rusage[gpu=2] span[ptile=1]" command
 
 ## VERSION HISTORY
 
+- **1.4** - Security hardening and robustness
+  - Commands are executed via fork/execvp (no shell) -- fixes command
+    injection via -j, -F and JOBS_JOBID
+  - Strict input validation for job ids, group names and expressions
+  - Fixed read_wcoll callback signature (was returning int, framework
+    expects hostlist_t)
+  - -J option (replaces the never-functional --jhinno-include-unknown
+    long option; pdsh's getopt does not support long options)
+  - -J actually filters "unknown" STATUS hosts from jhosts -w output
+  - Conflict detection extended to JOBS_JOBID resource string + -F
+
 - **1.3** - Enhanced -j option with full resource request string support
   - Support for complete resource request strings: select, order, rusage, span
   - Simplified usage: pdsh -j "select[mem>1000]"
@@ -299,7 +310,7 @@ pdsh -j "select[mem>1000] order[rusage:mem] rusage[gpu=2] span[ptile=1]" command
   - Support for -j job ID and node groups
   - Support for -j all
   - JOBS_JOBID and JH_HOSTS environment variables
-  --jhinno-include-unknown option
+  - -J include-unknown option (long form was not functional; see 1.4)
 
 ## REQUIREMENTS
 
