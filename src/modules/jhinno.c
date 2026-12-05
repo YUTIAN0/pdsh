@@ -35,8 +35,6 @@
 #include <errno.h>
 #include <unistd.h>
 #include <fcntl.h>
-#include <limits.h>
-#include <sys/stat.h>
 #include <sys/wait.h>
 
 #include "src/common/hostlist.h"
@@ -97,7 +95,7 @@ struct pdsh_module_option jhinno_module_options[] = {
 struct pdsh_module pdsh_module_info = {
     "misc",
     "jhinno",
-    "Author",
+    "yutian <yutian@yutian.icu>",
     "Target nodes from jhinno job scheduler via jjobs/jhosts",
     DSH | PCP,
     &jhinno_module_ops,
@@ -146,9 +144,9 @@ static int _is_resource_request_string(const char *s)
  * allowlist keeps hostile input away from jjobs/jhosts argument parsing
  * and catches quoting mistakes early.
  *
- * mode == 0 (plain token: job id or node group name):
+ * VALIDATE_TOKEN (job id or node group name):
  *   alnum , . _ - * [ ] only.  No whitespace, no shell operators at all.
- * mode == 1 (resource request string / -F expression):
+ * VALIDATE_EXPR (resource request string / -F expression):
  *   additionally allows ( ) > < = ! & | : space tab " ' @ % ^ $ ? /
  *   (expression syntax like select[mem>1000 && gpus>0] rusage[gpu=2:mem=16G])
  *
@@ -156,7 +154,12 @@ static int _is_resource_request_string(const char *s)
  *   ` ; \ newline CR
  * and any other unlisted character.
  */
-static int _validate_query_string_mode(const char *s, int mode)
+typedef enum {
+    VALIDATE_TOKEN = 0,     /* job id or node group name   */
+    VALIDATE_EXPR  = 1      /* resource request expression */
+} validate_mode_t;
+
+static int _validate_string(const char *s, validate_mode_t mode)
 {
     if (s == NULL || *s == '\0')
         return 0;
@@ -177,7 +180,7 @@ static int _validate_query_string_mode(const char *s, int mode)
         case ' ': case '\t':
         case '"': case '\'': case '@': case '%': case '^': case '$': case '?':
         case '/':
-            if (mode == 1)
+            if (mode == VALIDATE_EXPR)
                 continue;
             return 0;
         /* Sequencing / substitution metacharacters -- always reject: */
@@ -193,13 +196,13 @@ static int _validate_query_string_mode(const char *s, int mode)
 /* plain token: job id or node group name */
 static int _validate_query_string(const char *s)
 {
-    return _validate_query_string_mode(s, 0);
+    return _validate_string(s, VALIDATE_TOKEN);
 }
 
 /* resource request string / filter expression */
 static int _validate_expr_string(const char *s)
 {
-    return _validate_query_string_mode(s, 1);
+    return _validate_string(s, VALIDATE_EXPR);
 }
 
 /*
@@ -243,7 +246,11 @@ static FILE *_popen_argv(char *const argv[])
         }
 
         execvp(argv[0], argv);
-        _exit(255); /* exec failed */
+        /* exec failed -- report in the child so the caller's pclose sees a
+         * message instead of just an exit status */
+        fprintf(stderr, "jhinno: command not found or not executable: %s\n",
+                argv[0]);
+        _exit(255);
     }
 
     /* Parent */
@@ -274,69 +281,29 @@ static int _pclose_argv(FILE *fp)
 }
 
 /*
- * Locate a command in PATH (static buffer, like a mini which(1)).
- * Returns the full path, or NULL if not found.
+ * Execute a command safely (no shell) and return a stream with its stdout.
+ * argv is a NULL-terminated argument vector with argv[0] = command name
+ * (resolved via execvp's own PATH search).  Stderr is discarded.
+ *
+ * Returns NULL if the command is not found or fork/pipe failed.
  */
-static const char *_find_in_path(const char *cmd)
+static FILE *_jhinno_run_cmd_argv(char *const argv[])
 {
-    static char fullpath[PATH_MAX];
-    const char *path = getenv("PATH");
-    char *copy, *dir, *saveptr = NULL;
-
-    if (cmd == NULL || cmd[0] == '\0')
-        return NULL;
-
-    /* Absolute or relative path with a slash: use as-is */
-    if (strchr(cmd, '/') != NULL)
-        return cmd;
-
-    if (path == NULL || path[0] == '\0')
-        path = "/usr/bin:/bin";
-
-    copy = strdup(path);
-    if (copy == NULL)
-        return NULL;
-
-    for (dir = strtok_r(copy, ":", &saveptr); dir != NULL;
-         dir = strtok_r(NULL, ":", &saveptr)) {
-        struct stat st;
-        int n = snprintf(fullpath, sizeof(fullpath), "%s/%s", dir, cmd);
-        if (n < 0 || (size_t)n >= sizeof(fullpath))
-            continue;
-        if (stat(fullpath, &st) == 0 && S_ISREG(st.st_mode) &&
-            access(fullpath, X_OK) == 0) {
-            free(copy);
-            return fullpath;
-        }
-    }
-
-    free(copy);
-    return NULL;
+    return _popen_argv(argv);
 }
 
 /*
- * Execute jjobs or jhosts safely (no shell) and return a stream with its
- * stdout. Stderr is discarded.  extra1/extra2 are optional extra arguments
- * (each may be NULL).  The variable argument is the final argument (e.g.
- * jobid, group name, or filter expression) and may be NULL.
- *
- * Returns NULL if the command is not available or fork/pipe failed.
+ * Convenience wrapper: "cmdname [arg1] [arg2] [arg3]" with any trailing
+ * args NULL (e.g. jobid, group name, or filter expression).
  */
 static FILE *_jhinno_run_cmd(const char *cmdname, const char *arg1,
                              const char *arg2, const char *arg3)
 {
-    char *argv[8];
+    char *argv[6];
     int i = 0;
-    const char *path;
     FILE *fp;
 
-    path = _find_in_path(cmdname);
-    if (path == NULL) {
-        err("%p: jhinno: command not found in PATH: %s\n", cmdname);
-        return NULL;
-    }
-
-    argv[i++] = (char *) path;
+    argv[i++] = (char *) cmdname;
     if (arg1 != NULL)
         argv[i++] = (char *) arg1;
     if (arg2 != NULL)
@@ -345,7 +312,7 @@ static FILE *_jhinno_run_cmd(const char *cmdname, const char *arg1,
         argv[i++] = (char *) arg3;
     argv[i] = NULL;
 
-    fp = _popen_argv(argv);
+    fp = _jhinno_run_cmd_argv(argv);
     return fp;
 }
 
@@ -578,13 +545,13 @@ static hostlist_t _jhinno_wcoll_from_jobid(const char *jobid)
  * the user passed -J (include_unknown).  Any other status ("ok",
  * "unavail", "closed", ...) is accepted.
  *
- * hostname must be the pointer returned by strtok(line_copy, " \t") --
- * this function continues that tokenization with strtok(NULL, ...) to
- * fetch the status field.  Call it BEFORE any other strtok use.
+ * This function continues the caller's strtok() tokenization (hostname
+ * must be the pointer just returned by strtok) to fetch the status
+ * field, so call it BEFORE any other strtok use.
  *
  * Returns 1 if the row should be skipped.
  */
-static int _row_is_unknown_status(char *hostname)
+static int _row_is_unknown_status(void)
 {
     char *status;
 
@@ -601,276 +568,122 @@ static int _row_is_unknown_status(char *hostname)
 }
 
 /*
- * Parse jhosts output for specific node group
- * Format: skip header line, then read data rows, extract first column
+ * Parse the stdout of "jhosts -w ..." (already opened via _jhinno_run_cmd).
+ *
+ * Format: first line is a header; each data row is
+ *     HOSTNAME STATUS JL/U MAX ...
+ * Only the first column is kept.  Rows whose STATUS is "unknown" are
+ * skipped unless -J was given (include_unknown).
+ *
+ * Takes ownership of fp (closes it, like pclose).
+ * Returns a new hostlist (possibly empty if the command produced no
+ * usable rows), or NULL on a parse/alloc failure.
  */
-static hostlist_t _jhinno_wcoll_from_group(const char *nodegroup)
+static hostlist_t _jhinno_parse_jhosts_fp(FILE *fp)
 {
-    FILE *fp = NULL;
     char line[8192];  /* Large buffer for long host lists */
-    char line_copy[8192];  /* Copy for strtok */
     hostlist_t hl = NULL;
     int line_num = 0;
     int ret;
 
-    if (nodegroup == NULL || nodegroup[0] == '\0') {
-        err("%p: jhinno: nodegroup is NULL or empty\n");
+    if (fp == NULL)
         return NULL;
+
+    while (fgets(line, sizeof(line), fp) != NULL) {
+        char *hostname;
+
+        line_num++;
+
+        /* Skip first line (header) */
+        if (line_num == 1)
+            continue;
+
+        /* Remove newline; skip empty lines */
+        line[strcspn(line, "\n")] = '\0';
+        if (line[0] == '\0')
+            continue;
+
+        /* Extract hostname (first field) */
+        hostname = strtok(line, " \t");
+        if (hostname == NULL || hostname[0] == '\0')
+            continue;
+
+        /* Skip hosts in unknown status unless -J was given */
+        if (_row_is_unknown_status())
+            continue;
+
+        if (hl == NULL) {
+            hl = hostlist_create(hostname);
+            if (hl == NULL) {
+                err("%p: jhinno: Failed to create hostlist\n");
+                _pclose_argv(fp);
+                return NULL;
+            }
+        } else {
+            ret = hostlist_push_host(hl, hostname);
+            if (ret < 0) {
+                err("%p: jhinno: Failed to add host to list\n");
+                /* Continue with other hosts */
+            }
+        }
     }
 
-    if (!_validate_query_string(nodegroup)) {
+    if (_pclose_argv(fp) != 0)
+        err("%p: jhinno: jhosts command failed\n");
+
+    if (hl)
+        hostlist_uniq(hl);
+
+    return hl;
+}
+
+/*
+ * Query jhosts for a set of hosts and parse the result.
+ *
+ *   nodegroup == NULL          -> "jhosts -w"          (all nodes)
+ *   nodegroup != NULL          -> "jhosts -w <group>"
+ *   expr      != NULL          -> append "-R <expr>"  (jhosts-side filter)
+ *
+ * The filter is applied by jhosts itself, so combining a node group
+ * with a resource request expression yields the *intersection*
+ * (hosts in the group matching the expression), as documented.
+ *
+ * Returns a new hostlist, or NULL on failure (bad args, command not
+ * found, fork failure, or parse failure).
+ */
+static hostlist_t _jhinno_wcoll_jhosts(const char *nodegroup,
+                                       const char *expr)
+{
+    FILE *fp;
+
+    if (nodegroup != NULL && !_validate_query_string(nodegroup)) {
         err("%p: jhinno: invalid character in node group: '%s'\n", nodegroup);
         return NULL;
     }
-
-    /* Command: jhosts -w [nodegroup] [-R filter]
-     * (jhosts applies -R from the -F option via the module state) */
-    fp = _jhinno_run_cmd("jhosts", "-w", nodegroup, NULL);
-
-    if (fp == NULL) {
-        err("%p: jhinno: Failed to execute jhosts command: %s\n", strerror(errno));
+    if (expr != NULL && !_validate_expr_string(expr)) {
+        err("%p: jhinno: invalid character in resource request string: '%s'\n",
+            expr);
         return NULL;
     }
-    
-    while (fgets(line, sizeof(line), fp) != NULL) {
-        char *hostname;
-        line_num++;
 
-        /* Skip first line (header) */
-        if (line_num == 1)
-            continue;
-
-        /* Make a copy for strtok since it modifies the string */
-        strncpy(line_copy, line, sizeof(line_copy) - 1);
-        line_copy[sizeof(line_copy) - 1] = '\0';
-
-        /* Remove newline */
-        line_copy[strcspn(line_copy, "\n")] = '\0';
-
-        /* Skip empty lines */
-        if (strlen(line_copy) == 0)
-            continue;
-
-        /* Extract hostname (first field) */
-        hostname = strtok(line_copy, " \t");
-        if (hostname == NULL || hostname[0] == '\0')
-            continue;
-
-        /* Skip whitespace */
-        while (*hostname == ' ' || *hostname == '\t')
-            hostname++;
-
-        if (*hostname == '\0')
-            continue;
-
-        /* Skip hosts in unknown status unless -J was given */
-        if (_row_is_unknown_status(hostname))
-            continue;
-
-        if (hl == NULL) {
-            hl = hostlist_create(hostname);
-            if (hl == NULL) {
-                err("%p: jhinno: Failed to create hostlist\n");
-                if (fp) _pclose_argv(fp);
-                return NULL;
-            }
-        } else {
-            ret = hostlist_push_host(hl, hostname);
-            if (ret < 0) {
-                err("%p: jhinno: Failed to add host to list\n");
-                /* Continue with other hosts */
-            }
-        }
-    }
-    
-    if (fp) {
-        if (_pclose_argv(fp) != 0) {
-            err("%p: jhinno: jhosts command failed\n");
-        }
-    }
-    
-    if (hl)
-        hostlist_uniq(hl);
-    
-    return hl;
-}
-
-
-/*
- * Parse jhosts output for all nodes (jhosts -w)
- * Format: skip header line, then read data rows
- * Extract first column (hostname)
- * Rows with STATUS "unknown" are skipped unless -J was given.
- */
-static hostlist_t _jhinno_wcoll_all(void)
-{
-    FILE *fp = NULL;
-    char line[8192];  /* Large buffer for long host lists */
-    char line_copy[8192];  /* Copy for strtok */
-    hostlist_t hl = NULL;
-    int line_num = 0;
-    int ret;
-
-    /* Command: jhosts -w [-R filter] */
-    if (filter_expression != NULL) {
-        fp = _jhinno_run_cmd("jhosts", "-w", "-R", filter_expression);
-    } else {
+    if (nodegroup != NULL && expr != NULL)
+        fp = _jhinno_run_cmd_argv((char *const[]) {
+            (char *) "jhosts", (char *) "-w", (char *) nodegroup,
+            (char *) "-R", (char *) expr, NULL });
+    else if (nodegroup != NULL)
+        fp = _jhinno_run_cmd("jhosts", "-w", nodegroup, NULL);
+    else if (expr != NULL)
+        fp = _jhinno_run_cmd("jhosts", "-w", "-R", expr);
+    else
         fp = _jhinno_run_cmd("jhosts", "-w", NULL, NULL);
-    }
 
     if (fp == NULL) {
-        err("%p: jhinno: Failed to execute jhosts command: %s\n", strerror(errno));
+        err("%p: jhinno: Failed to execute jhosts command: %s\n",
+            strerror(errno));
         return NULL;
     }
 
-    while (fgets(line, sizeof(line), fp) != NULL) {
-        char *hostname;
-        line_num++;
-
-        /* Skip first line (header) */
-        if (line_num == 1)
-            continue;
-
-        /* Make a copy for strtok since it modifies the string */
-        strncpy(line_copy, line, sizeof(line_copy) - 1);
-        line_copy[sizeof(line_copy) - 1] = '\0';
-
-        /* Remove newline */
-        line_copy[strcspn(line_copy, "\n")] = '\0';
-
-        /* Skip empty lines */
-        if (strlen(line_copy) == 0)
-            continue;
-
-        /* Extract hostname (first field) */
-        hostname = strtok(line_copy, " \t");
-        if (hostname == NULL || hostname[0] == '\0')
-            continue;
-
-        /* Skip whitespace */
-        while (*hostname == ' ' || *hostname == '\t')
-            hostname++;
-
-        if (*hostname == '\0')
-            continue;
-
-        /* Skip hosts in unknown status unless -J was given */
-        if (_row_is_unknown_status(hostname))
-            continue;
-
-        if (hl == NULL) {
-            hl = hostlist_create(hostname);
-            if (hl == NULL) {
-                err("%p: jhinno: Failed to create hostlist\n");
-                if (fp) _pclose_argv(fp);
-                return NULL;
-            }
-        } else {
-            ret = hostlist_push_host(hl, hostname);
-            if (ret < 0) {
-                err("%p: jhinno: Failed to add host to list\n");
-                /* Continue with other hosts */
-            }
-        }
-    }
-
-    if (fp) {
-        if (_pclose_argv(fp) != 0) {
-            err("%p: jhinno: jhosts command failed\n");
-        }
-    }
-
-    if (hl)
-        hostlist_uniq(hl);
-
-    return hl;
-}
-
-/*
- * Parse using resource request string directly
- * Command: jhosts -w -R "expression"
-* Format: select[] order[] rusage[] span[]
-*/
-static hostlist_t _jhinno_wcoll_by_filter(const char *filter_expr)
-{
-    FILE *fp = NULL;
-    char line[8192];  /* Large buffer for long host lists */
-    char line_copy[8192];  /* Copy for strtok */
-    hostlist_t hl = NULL;
-    int line_num = 0;
-    int ret;
-
-    if (filter_expr == NULL || filter_expr[0] == '\0') {
-        err("%p: jhinno: resource request string is NULL or empty\n");
-        return NULL;
-    }
-
-    /* Command: jhosts -w -R "expression" */
-    fp = _jhinno_run_cmd("jhosts", "-w", "-R", filter_expr);
-
-    if (fp == NULL) {
-        err("%p: jhinno: Failed to execute jhosts command: %s\n", strerror(errno));
-        return NULL;
-    }
-    
-    while (fgets(line, sizeof(line), fp) != NULL) {
-        line_num++;
-        
-        /* Skip first line (header) */
-        if (line_num == 1)
-            continue;
-        
-        /* Make a copy for strtok since it modifies the string */
-        strncpy(line_copy, line, sizeof(line_copy) - 1);
-        line_copy[sizeof(line_copy) - 1] = '\0';
-        
-        /* Remove newline */
-        line_copy[strcspn(line_copy, "\n")] = '\0';
-        
-        /* Skip empty lines */
-        if (strlen(line_copy) == 0)
-            continue;
-        
-        /* Extract hostname (first field) */
-        char *hostname = strtok(line_copy, " \t");
-        if (hostname == NULL || hostname[0] == '\0')
-            continue;
-        
-        /* Skip whitespace */
-        while (*hostname == ' ' || *hostname == '\t')
-            hostname++;
-        
-        if (*hostname == '\0')
-            continue;
-        
-        /* For jhosts -w output, each line is just a hostname */
-        
-        if (hl == NULL) {
-            hl = hostlist_create(hostname);
-            if (hl == NULL) {
-                err("%p: jhinno: Failed to create hostlist\n");
-                if (fp) _pclose_argv(fp);
-                return NULL;
-            }
-        } else {
-            ret = hostlist_push_host(hl, hostname);
-            if (ret < 0) {
-                err("%p: jhinno: Failed to add host to list\n");
-                /* Continue with other hosts */
-            }
-        }
-    }
-    
-    if (fp) {
-        if (_pclose_argv(fp) != 0) {
-            err("%p: jhinno: jhosts command failed\n");
-        }
-    }
-    
-    if (hl)
-        hostlist_uniq(hl);
-    
-    return hl;
+    return _jhinno_parse_jhosts_fp(fp);
 }
 
 /*
@@ -944,6 +757,10 @@ static hostlist_t _jhinno_wcoll_from_jh_hosts(void)
  * (or NULL), NOT an int.  The framework in src/pdsh/mod.c assigns the
  * return value directly to a hostlist_t, so returning -1 here would be
  * interpreted as a bogus pointer.  Fatal errors use errx() (exits).
+ *
+ * Source precedence (first hit wins):
+ *   1. JH_HOSTS environment variable
+ *   2. -j options / JOBS_JOBID environment variable
  */
 static hostlist_t mod_jhinno_wcoll(opt_t *opt)
 {
@@ -951,18 +768,12 @@ static hostlist_t mod_jhinno_wcoll(opt_t *opt)
     hostlist_t tmp_hl = NULL;
     ListIterator li = NULL;
     char *job = NULL;
+    const char *group_filter = filter_expression; /* expr applied to groups */
     int ret;
 
     if (job_list && opt->wcoll) {
         errx("%p: do not specify -j with any other node selection option.\n");
     }
-
-    /*
-     * Priority:
-     * 1. -j options
-     * 2. environment variable JOBS_JOBID
-     * 3. environment variable JH_HOSTS
-     */
 
     /* First, try JH_HOSTS environment variable */
     if (job_list == NULL) {
@@ -986,21 +797,52 @@ static hostlist_t mod_jhinno_wcoll(opt_t *opt)
                     errx("%p: jhinno: invalid character in JOBS_JOBID: '%s'\n",
                          env_var);
                 }
-                hl = _jhinno_wcoll_by_filter(env_var);
+                hl = _jhinno_wcoll_jhosts(NULL, env_var);
             } else if (_is_jobid_numeric(env_var)) {
                 hl = _jhinno_wcoll_from_jobid(env_var);
             } else if (strcmp(env_var, "all") == 0) {
-                hl = _jhinno_wcoll_all();
+                hl = _jhinno_wcoll_jhosts(NULL, filter_expression);
             } else {
                 if (!_validate_query_string(env_var)) {
                     errx("%p: jhinno: invalid character in JOBS_JOBID: '%s'\n",
                          env_var);
                 }
-                hl = _jhinno_wcoll_from_group(env_var);
+                hl = _jhinno_wcoll_jhosts(env_var, group_filter);
             }
         }
     } else {
-        /* Process list of jobs/groups */
+        /*
+         * Process the -j list.  A resource request expression inside the
+         * list ("c9A75,select[mem>1000]") is NOT queried as a separate
+         * all-nodes query: it is applied as a jhosts -R filter to the
+         * other entries, so the result is "hosts in the group matching
+         * the expression" (intersection), as documented.  Two passes:
+         * first pull any expression out of the list (it may appear
+         * before or after the groups it filters), then query.
+         */
+        li = list_iterator_create(job_list);
+        if (li == NULL) {
+            errx("%p: jhinno: Failed to create iterator\n");
+        }
+
+        /* Pass 1: extract (and validate) the resource request expression */
+        while ((job = list_next(li))) {
+            if (job == NULL || !_is_resource_request_string(job))
+                continue;
+
+            if (!_validate_expr_string(job)) {
+                errx("%p: jhinno: invalid character in -j expression: '%s'\n",
+                     job);
+            }
+            if (group_filter != NULL && strcmp(group_filter, job) != 0) {
+                errx("%p: jhinno: only one resource request string is "
+                     "allowed in the -j list\n");
+            }
+            group_filter = job;
+        }
+        list_iterator_destroy(li);
+
+        /* Pass 2: query every non-expression entry with the filter */
         li = list_iterator_create(job_list);
         if (li == NULL) {
             errx("%p: jhinno: Failed to create iterator\n");
@@ -1010,15 +852,11 @@ static hostlist_t mod_jhinno_wcoll(opt_t *opt)
             if (job == NULL || job[0] == '\0')
                 continue;
 
-            /* Check for resource request string: select[], order[], rusage[], span[] */
-            if (_is_resource_request_string(job)) {
-                if (!_validate_expr_string(job)) {
-                    errx("%p: jhinno: invalid character in -j expression: '%s'\n",
-                         job);
-                }
-                tmp_hl = _jhinno_wcoll_by_filter(job);
-            } else if (strcmp(job, "all") == 0) {
-                tmp_hl = _jhinno_wcoll_all();
+            if (_is_resource_request_string(job))
+                continue;   /* already applied as group_filter */
+
+            if (strcmp(job, "all") == 0) {
+                tmp_hl = _jhinno_wcoll_jhosts(NULL, group_filter);
             } else if (_is_jobid_numeric(job)) {
                 tmp_hl = _jhinno_wcoll_from_jobid(job);
             } else {
@@ -1026,7 +864,7 @@ static hostlist_t mod_jhinno_wcoll(opt_t *opt)
                     errx("%p: jhinno: invalid character in -j argument: '%s'\n",
                          job);
                 }
-                tmp_hl = _jhinno_wcoll_from_group(job);
+                tmp_hl = _jhinno_wcoll_jhosts(job, group_filter);
             }
 
             if (tmp_hl) {
@@ -1043,6 +881,14 @@ static hostlist_t mod_jhinno_wcoll(opt_t *opt)
             }
         }
         list_iterator_destroy(li);
+
+        /*
+         * Expression-only list ("-j select[mem>1000]"): no group to
+         * filter, so the expression is a standalone all-nodes query
+         * (README.jhinno "Resource Request Strings" examples 1-6).
+         */
+        if (hl == NULL && group_filter != NULL)
+            hl = _jhinno_wcoll_jhosts(NULL, group_filter);
     }
 
     if (hl)

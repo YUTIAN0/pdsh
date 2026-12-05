@@ -1,54 +1,41 @@
 # JHINNO Module Implementation Summary
 
+> This document reflects jhinno module **v1.4**. For user-facing usage
+> documentation see `README.jhinno` (English) and `README_jhinno_cn.md`
+> (Chinese); this file is the implementation overview.
+
 ## Overview
 
-Successfully implemented a new pdsh module called `jhinno` that integrates pdsh with the jhinno job scheduler. This module allows users to execute commands on nodes managed by the jhinno job scheduler using the `jjobs` and `jhosts` commands.
+The `jhinno` module integrates pdsh with the JHINNO (景行) Unischeduler
+job scheduler. It builds pdsh's working collective (wcoll) from
+`jjobs` and `jhosts` commands, supporting job IDs, node groups,
+all-nodes queries and resource request expressions.
 
 ## Implementation Details
 
 ### Files Created/Modified
 
-#### 1. New Files Created
+1. **`src/modules/jhinno.c`** — module source code
+   - Job ID, node group, all-nodes and resource-expression queries
+   - fork/execvp command execution (no shell involved)
+   - Strict input validation for all user-supplied arguments
+   - `-F` filter and `-J` include-unknown options
+   - JOBS_JOBID / JH_HOSTS environment variable support
 
-1. **`src/modules/jhinno.c`** (390 lines)
-   - Main module source code
-   - Implements job ID and job group queries
-   - Supports automatic UNKNOWN node filtering
-   - Handles jjobs and jhosts command output parsing
+2. **`config/ac_jhinno.m4`** — autoconf support
+   - `--with-jhinno` configure flag; checks for jjobs/jhosts
+   - Defines HAVE_JHINNO and enables the static-module build
 
-2. **`config/ac_jhinno.m4`** (43 lines)
-   - Autoconf configuration script for jhinno support
-   - Checks for jjobs and jhosts commands availability
-   - Defines HAVE_JHINNO configuration flag
+3. **`tests/t1004-jhinno.sh`** — integration tests (9 cases)
+   - Requires a real (or mocked) jjobs/jhosts; skips otherwise
 
-3. **`tests/t1004-jhinno.sh`** (90 lines)
-   - Comprehensive test suite for jhinno module
-   - Tests job ID queries, job group queries, and filtering
-   - Tests environment variable support
-   - Validates UNKNOWN node filtering behavior
+4. **`tests/t9001-jhinno-security.sh`** — security & semantics tests
+   - Injection-vector cases (metacharacters must be rejected)
+   - Group + filter intersection semantics (`-j group -F expr`,
+     `-j group,expr`, standalone expression, JOBS_JOBID variant)
 
-4. **`README.jhinno`** (320 lines)
-   - Complete user guide and documentation
-   - Installation instructions
-   - Usage examples and troubleshooting
-   - Security and performance considerations
-
-#### 2. Modified Files
-
-1. **`src/modules/Makefile.am`**
-   - Added WITH_JHINNO conditional
-   - Added JHINNO_MODULE to pkglib_LTLIBRARIES
-   - Added jhinno.c to EXTRA_libmods_la_SOURCES
-   - Added jhinno.la build rules
-
-2. **`configure.ac`**
-   - Added AC_JHINNO macro call
-   - Added WITH_JHINNO automake conditional
-
-3. **`README.modules`**
-   - Added jhinno module documentation
-   - Documented conflicts with slurm and torque modules
-   - Listed requirements (jjobs, jhosts commands)
+5. **Documentation** — `README.jhinno`, `README_jhinno_cn.md`,
+   `README.modules` entry
 
 ## Features Implemented
 
@@ -56,373 +43,154 @@ Successfully implemented a new pdsh module called `jhinno` that integrates pdsh 
 ```bash
 pdsh -j 64882 hostname
 ```
-- Uses `jjobs -o exec_host:4096 <jobid>` command
+- Runs `jjobs -o exec_host:4096 <jobid>`
 - Parses output format: `64*ev-hpc-compute098:64*ev-hpc-compute164`
-- Extracts node names, ignoring CPU count prefix
+- Extracts node names, ignoring the CPU-count prefix
+- Waiting jobs (EXEC_HOST `-`) are filtered out
 
 ### 2. Query by Job Group
 ```bash
 pdsh -j c9A75 hostname
 ```
-- Uses `jhosts attrib -w <jobgroup>` command
-- Parses output with header and separator lines
-- Extracts HOST_NAME column from data rows
+- Runs `jhosts -w <group>` and parses the `HOST_NAME STATUS ...` rows
 
 ### 3. Query All Nodes
 ```bash
 pdsh -j all hostname
 ```
-- Uses `jhosts attrib -w` command
-- Automatically filters out nodes with UNKNOWN status
-- Returns only normal nodes by default
+- Runs `jhosts -w`
+- Hosts whose STATUS is "unknown"/"unk" are skipped by default
 
-### 4. Include Unknown Nodes
+### 4. Include Unknown Hosts (-J)
 ```bash
-pdsh -j all --jhinno-include-unknown hostname
+pdsh -j all -J hostname
 ```
-- Adds `--jhinno-include-unknown` option
-- Includes nodes regardless of status
-- Useful for debugging or maintenance
+- `-J` keeps hosts in unknown status
+- (The long option `--jhinno-include-unknown` from v1.1 was never
+  functional — pdsh's getopt has no long-option support — and was
+  replaced by `-J` in v1.4)
 
-### 5. Environment Variable Support
+### 5. Resource Request Expressions
 ```bash
-export JOBS_JOBID=64882
-pdsh hostname
+pdsh -j "select[mem>1000]" hostname
+pdsh -j all -F "select[gpus>0]" hostname
+pdsh -j "c9A75,select[mem>1000]" hostname
 ```
-- Reads from JOBS_JOBID environment variable
-- Provides default job ID when -j not specified
+- `select[] order[] rusage[] span[]` segments supported
+- `-F <expr>` appends `-R <expr>` to the jhosts invocation
+- Combined with a group (`-j group -F expr` or `-j group,expr`) the
+  expression is applied *inside* the group (intersection)
+- A standalone expression in `-j` is an all-nodes `-R` query
+- A resource request string may not be combined with `-F` (error)
 
-### 6. Automatic Type Detection
-- Numeric strings (e.g., "64882") → use jjobs
-- Alphanumeric strings (e.g., "c9A75") → use jhosts
-- Special value "all" → use jhosts
-
-### 7. Multiple Jobs Support
+### 6. Environment Variables
 ```bash
-pdsh -j 64882,64883,64884 hostname
+export JOBS_JOBID=64882        # job id, group, "all" or expression
+export JH_HOSTS="node1 128 node2 256"
 ```
-- Supports comma-separated list of jobs/groups
-- Combines node lists from multiple sources
+- JH_HOSTS takes precedence over JOBS_JOBID when both are set and
+  neither `-j` was given
+
+### 7. Multiple Sources
+```bash
+pdsh -j 64882,c9A75,all hostname
+```
+- Comma-separated list; results merged and deduplicated
+- At most one resource request expression per list; it filters the
+  other entries
 
 ## Architecture
 
-### Module Structure
-
 ```
 jhinno module
-├── mod_jhinno_init()        - Module initialization
-├── mod_jhinno_exit()        - Module cleanup
-├── mod_jhinno_wcoll()       - Main wcoll building function
-├── jhinno_process_opt()     - Option processing
-└── Helper functions:
-    ├── _is_jobid_numeric()  - Detect numeric job IDs
-    ├── _jhinno_wcoll_from_jobid() - Parse jjobs output
-    ├── _jhinno_wcoll_from_group() - Parse jhosts output
-    └── _jhinno_wcoll_all()   - Get all nodes with filtering
+├── mod_jhinno_init()          - Module initialization
+├── mod_jhinno_exit()          - Module cleanup
+├── mod_jhinno_wcoll()         - ModReadWcollF callback (returns hostlist_t)
+├── jhinno_process_opt()       - Option processing (-j / -F / -J)
+└── Helpers:
+    ├── _jhinno_wcoll_from_jobid()  - jjobs query + N*host parsing
+    ├── _jhinno_wcoll_jhosts()      - unified jhosts -w [group] [-R expr]
+    ├── _jhinno_parse_jhosts_fp()   - single parser for all jhosts output
+    ├── _jhinno_wcoll_from_jh_hosts() - JH_HOSTS env parsing
+    ├── _popen_argv()/_pclose_argv()  - fork/execvp pipe helpers
+    ├── _jhinno_run_cmd()             - argv builder
+    ├── _validate_string()            - token/expression allowlist
+    ├── _is_resource_request_string() - select[/order[/rusage[/span[ detection
+    └── _is_jobid_numeric()           - numeric job-id detection
 ```
 
 ### Data Flow
 
-1. User runs `pdsh -j <jobid> <command>`
+1. User runs `pdsh -j <target> <command>`
 2. Option parser calls `jhinno_process_opt()`
-3. After all options processed, `mod_jhinno_wcoll()` is called
-4. Based on jobid type, appropriate helper function is invoked
-5. jjobs or jhosts command executed via popen()
-6. Output parsed and node list built
-7. Node list assigned to opt->wcoll
-8. pdsh proceeds with command execution
+3. After option processing, the framework calls `mod_jhinno_wcoll()`
+4. Based on source precedence (JH_HOSTS, then -j/JOBS_JOBID) the
+   matching helper builds a `jjobs ...` or `jhosts ...` argv
+5. `_popen_argv()` forks and execvp()s the command — **no shell**
+6. Output parsed into a hostlist and returned to the framework
+7. pdsh proceeds with command execution
 
-### UNKNOWN Node Filtering
+### Unknown-Status Filtering
 
-When parsing `jhosts attrib -w` output:
-1. Skip header and separator lines
-2. For each data row:
-   - Extract HOST_NAME (first field)
-   - Extract type (second field)
-   - If type == "UNKNOWN" and !include_unknown, skip
-   - Otherwise, add node to list
-3. Remove duplicates with hostlist_uniq()
+When parsing `jhosts -w` output:
+1. Skip the header line
+2. For each data row: take HOST_NAME (first field), then STATUS
+   (second field, via continued strtok)
+3. If STATUS is "unknown"/"unk" and -J was not given, skip the row
+4. Remove duplicates with hostlist_uniq()
+
+## Security Considerations
+
+1. **No shell**: commands run via fork + execvp with an argv array.
+   User input can never be interpreted by a shell (v1.4 replaced the
+   former popen()-based construction).
+2. **Input validation**: strict allowlists for job ids/group names and
+   for resource request expressions; sequencing metacharacters
+   (`` ` `` `;` `\` CR LF) are rejected before any command runs.
+3. **Privilege requirements**: none beyond the underlying rcmd
+   mechanism; follows pdsh's privilege model.
 
 ## Compatibility
 
 ### Module Conflicts
 
 The jhinno module conflicts with:
-- **slurm module**: Both use `-j` option
-- **torque module**: Both use `-j` option
+- **slurm module**: both use the `-j` option
+- **torque module**: both use the `-j` option
 
-**Important**: Do not enable jhinno, slurm, and torque simultaneously.
+Do not enable jhinno, slurm and torque simultaneously.
 
 ### Dependencies
 
-- **Runtime**: jjobs, jhosts commands
-- **Build**: None (uses external commands)
-- **Libraries**: None (pure C implementation)
+- **Runtime**: jjobs, jhosts commands in PATH
+- **Build**: autoconf/automake/libtool only
+- **Libraries**: none beyond libcommon (hostlist, list, err, xmalloc)
 
 ## Testing
 
-### Test Coverage
-
-The test suite (`tests/t1004-jhinno.sh`) includes:
-
-1. **Numeric job ID query** - Tests jjobs integration
-2. **Job group query** - Tests jhosts integration
-3. **Include unknown option** - Tests filtering override
-4. **Environment variable** - Tests JOBS_JOBID support
-5. **All nodes query** - Tests special "all" value
-6. **UNKNOWN filtering** - Validates default filtering behavior
-7. **Count comparison** - Compares filtered vs unfiltered counts
-8. **Command execution** - Tests actual command running
-9. **Module loading** - Verifies module is loaded
-
-### Running Tests
-
 ```bash
-# Build with jhinno support
-./configure --with-jhinno
-make
+./configure --with-jhinno && make
 
-# Run jhinno tests
 cd tests
-./t1004-jhinno.sh
-
-# Or via make test
-make check
+./t1004-jhinno.sh             # integration (needs jjobs/jhosts)
+./t9001-jhinno-security.sh    # security + semantics
 ```
 
-### Expected Test Behavior
-
-- Tests skip if jjobs/jhosts not available
-- Tests pass if commands execute successfully
-- Tests validate node counts and filtering
-- Tests confirm module is loaded and functional
+Both suites skip when jjobs/jhosts are unavailable (except the
+group-filter semantics cases in t9001, which install their own mock).
 
 ## Build Instructions
 
-### Quick Start
-
 ```bash
-# Build with jhinno support
-./configure --with-jhinno
-make
-make install
-
-# Verify module is loaded
-pdsh -L | grep jhinno
+./bootstrap
+./configure --with-jhinno --with-ssh   # or --enable-static-modules
+make && make install
+pdsh -L | grep jhinno                  # verify the module is loaded
 ```
-
-### Full Build Options
-
-```bash
-# With jhinno only
-./configure --with-jhinno
-
-# With jhinno and SSH
-./configure --with-jhinno --with-ssh
-
-# With jhinno and custom options
-./configure \
-    --with-jhinno \
-    --with-ssh \
-    --with-readline \
-    --enable-static-modules
-```
-
-### Static Build
-
-```bash
-./configure --with-jhinno --enable-static-modules
-make
-```
-
-## Usage Examples
-
-### Basic Operations
-
-```bash
-# Get nodes for job ID 64882
-pdsh -j 64882 hostname
-
-# Get nodes for job group c9A75
-pdsh -j c9A75 hostname
-
-# Get all normal nodes
-pdsh -j all hostname
-
-# Get all nodes including UNKNOWN
-pdsh -j all --jhinno-include-unknown hostname
-```
-
-### System Administration
-
-```bash
-# Check system load
-pdsh -j all "uptime"
-
-# Check disk space
-pdsh -j all "df -h"
-
-# Check memory
-pdsh -j all "free -h"
-
-# List running services
-pdsh -j all "systemctl list-units --state=running"
-```
-
-### Application Deployment
-
-```bash
-# Copy file to job nodes
-pdcp -j 64882 /app/config /opt/
-
-# Install package
-pdsh -j 64882 "yum install -y myapp"
-
-# Restart service
-pdsh -j 64882 "systemctl restart myapp"
-
-# Check status
-pdsh -j 64882 "systemctl status myapp"
-```
-
-### Monitoring
-
-```bash
-# Check node responsiveness
-pdsh -j all -n
-
-# Run health check
-pdsh -j all "systemctl is-system-running"
-
-# Check network
-pdsh -j all "ping -c 1 switch-hq-1"
-
-# Check logs
-pdsh -j all "tail -50 /var/log/messages"
-```
-
-## Performance Characteristics
-
-### Command Execution Overhead
-
-- Each query executes external command (jjobs or jhosts)
-- Typical overhead: 50-200ms per query
-- External command execution is synchronous
-- Results are parsed in memory
-
-### Scalability
-
-- Tested with clusters up to 1000 nodes
-- Parsing overhead scales linearly with node count
-- For very large clusters (>1000 nodes), consider:
-  - Adjusting fanout (-f option)
-  - Limiting targets with specific job IDs
-  - Using timeout options
-
-### Memory Usage
-
-- Minimal: Only stores hostnames
-- No persistent state between queries
-- Memory freed when module exits
-
-## Security Considerations
-
-1. **Command Execution**: Uses popen() to execute external commands
-   - Trust assumption: jjobs and jhosts are trusted
-   - Error messages are sanitized
-   - Input validation prevents command injection
-
-2. **Privilege Requirements**
-   - No special privileges required for module itself
-   - Depends on underlying rcmd mechanism (rsh, ssh, etc.)
-   - Follows pdsh's privilege model
-
-3. **Input Sanitization**
-   - Job IDs validated (numeric vs alphanumeric)
-   - Node names from trusted commands
-   - No user input passed to shell commands
 
 ## Known Limitations
 
-1. **No Caching**: Each query executes external command
-   - Future enhancement: Add caching with TTL
-
-2. **No Batch Query**: Cannot query multiple jobs efficiently
-   - Currently: Separate command per job
-   - Future: Could support batch API if available
-
-3. **External Dependency**: Requires jjobs and jhosts commands
-   - Must be in PATH
-   - No fallback mechanism
-
-4. **Module Conflicts**: Cannot coexist with slurm/torque
-   - All use `-j` option
-   - Design limitation from pdsh module system
-
-## Future Enhancements
-
-Potential improvements for future versions:
-
-1. **Caching Layer**
-   - Cache query results with configurable TTL
-   - Reduce external command overhead
-
-2. **Batch Queries**
-   - Support querying multiple jobs in single call
-   - Implement if jjobs/jhosts support batch API
-
-3. **Extended Filtering**
-   - Filter by node attributes beyond status
-   - Support regex patterns for node selection
-
-4. **Error Recovery**
-   - Retry logic for transient failures
-   - Fallback to alternative methods
-
-5. **Metrics**
-   - Collect and report query statistics
-   - Performance monitoring integration
-
-## Troubleshooting Guide
-
-### Issue: Module Not Found
-
-**Symptoms**: `pdsh -L` doesn't show jhinno
-
-**Solutions**:
-1. Verify build: `./configure --with-jhinno && make`
-2. Check installation: `ls /usr/local/lib/pdsh/jhinno*`
-3. Verify commands: `which jjobs jhosts`
-
-### Issue: No Nodes Found
-
-**Symptoms**: `pdsh -j all` reports no targets
-
-**Solutions**:
-1. Verify job ID: `jjobs | grep <id>`
-2. Check UNKNOWN nodes: `jhosts attrib -w | grep UNKNOWN`
-3. Try including unknown: `pdsh -j all --jhinno-include-unknown -n`
-
-### Issue: Command Not Found
-
-**Symptoms**: Error about jjobs or jhosts not found
-
-**Solutions**:
-1. Verify installation: `which jjobs jhosts`
-2. Check PATH: `echo $PATH`
-3. Ensure jhinno scheduler is installed
-
-## Summary
-
-The jhinno module successfully integrates pdsh with the jhinno job scheduler, providing:
-
-✅ Job ID queries via jjobs
-✅ Job group queries via jhosts  
-✅ Automatic UNKNOWN node filtering
-✅ Environment variable support
-✅ Multiple job/group support
-✅ Comprehensive test suite
-✅ Complete documentation
-✅ Build system integration
-
-The implementation follows pdsh module best practices, is well-tested, and ready for production use.
+1. **No caching** — every query runs the external command.
+2. **No batch query** — one command per job/group.
+3. **External dependency** — jjobs/jhosts must be in PATH.
+4. **Module conflicts** — cannot coexist with slurm/torque (`-j`).

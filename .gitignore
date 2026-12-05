@@ -43,7 +43,6 @@ src/pdsh/pdsh.inst
 
 # Test and temporary files
 compile_output.log
-test_jhosts_parse.c
 *.log
 *.trs
 
@@ -51,7 +50,6 @@ test_jhosts_parse.c
 *~
 *.swp
 *.swo
-.vimrc
 
 # IDE files
 .vscode/

@@ -63,9 +63,11 @@ test_expect_success "jhinno: UNKNOWN nodes filtered by default" '
     # Expected: all minus unknown
     expected=$((all_nodes - unknown_nodes))
 
-    # pdsh node count from -q output ("-- Target nodes --" section).
-    # -R exec avoids rcmd socket permission issues; -q never connects.
-    pdsh_wcoll=$(pdsh -R exec -j all -q true 2>/dev/null | awk "/-- Target nodes/{getline; print}")
+    # pdsh node count from -Q output ("-- Target nodes --" section).
+    # -Q is info-only (never connects) and expands host ranges so that
+    # each node appears as its own comma-separated item.  -R exec avoids
+    # rcmd socket permission issues.
+    pdsh_wcoll=$(pdsh -R exec -j all -Q true 2>/dev/null | awk "/-- Target nodes/{getline; print}")
     pdsh_nodes=0
     if [ -n "$pdsh_wcoll" ] && [ "$pdsh_wcoll" != "none" ]; then
         pdsh_nodes=$(echo "$pdsh_wcoll" | tr "," "\n" | grep -c .)
@@ -79,7 +81,7 @@ test_expect_success "jhinno: UNKNOWN nodes filtered by default" '
 test_expect_success "jhinno: include unknown nodes increases count" '
     _wcoll_count() {
         local w n
-        w=$(pdsh -R exec "$@" -q true 2>/dev/null | awk "/-- Target nodes/{getline; print}")
+        w=$(pdsh -R exec "$@" -Q true 2>/dev/null | awk "/-- Target nodes/{getline; print}")
         n=0
         if [ -n "$w" ] && [ "$w" != "none" ]; then
             n=$(echo "$w" | tr "," "\n" | grep -c .)

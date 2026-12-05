@@ -28,6 +28,12 @@ _injection_check() {
 
 export TMPDIR_INJ_MARKER="$PWD/.pdsh-injection-marker"
 
+# Mock bin directory for group-filter semantics tests (Test 8 below).
+# It is prepended to PATH only inside those tests, so the real (or
+# pre-existing mock) jhosts keeps serving the other cases.
+MOCKBIN="$PWD/.pdsh-mockbin"
+mkdir -p "$MOCKBIN"
+
 # ---------------------------------------------------------------------------
 # Test 1: -j with shell metacharacters must not execute injected command
 #
@@ -79,32 +85,142 @@ test_expect_success "jhinno: -j rejects command substitution \$()" '
 
 # ---------------------------------------------------------------------------
 # Test 6: legitimate resource request strings still work
-# (error output from pdsh is fine -- what matters is exit handling and
-#  that the module accepted the syntax instead of rejecting it outright)
+# The command output must NOT contain a validation rejection; we assert
+# positively that no line mentions "invalid character" (unlike grep -qv,
+# which succeeds if ANY line lacks the phrase).
 # ---------------------------------------------------------------------------
 test_expect_success "jhinno: valid resource string is not rejected as invalid" '
     out=$(pdsh -j "select[mem>1]" -w localhost true 2>&1)
-    echo "$out" | grep -qv "invalid character"
+    ! echo "$out" | grep -q "invalid character"
 '
 
 test_expect_success "jhinno: valid multi-segment resource string accepted" '
     out=$(pdsh -j "select[mem>1000 && gpus>=2] order[rusage:mem] rusage[gpu=2:mem=16G] span[ptile=1]" -w localhost true 2>&1)
-    echo "$out" | grep -qv "invalid character"
+    ! echo "$out" | grep -q "invalid character"
 '
 
 test_expect_success "jhinno: valid -F expression accepted" '
     out=$(pdsh -j all -F "select[mem>1000 && gpus>0]" -w localhost true 2>&1)
-    echo "$out" | grep -qv "invalid character"
+    ! echo "$out" | grep -q "invalid character"
 '
 
 # ---------------------------------------------------------------------------
-# Test 7: hostname-with-asterisk jjobs output parsing (regression check
-# against the real format "64*host:32*host2")
+# Test 7: node group names with dots and dashes are accepted
 # ---------------------------------------------------------------------------
 test_expect_success "jhinno: node group with dots and dashes accepted" '
     out=$(pdsh -j "c9A75,compute-1" -w localhost true 2>&1)
-    echo "$out" | grep -qv "invalid character"
+    ! echo "$out" | grep -q "invalid character"
 '
 
+# ---------------------------------------------------------------------------
+# Test 8: group + filter semantics
+#
+# "-j group -F expr" and "-j group,expr" must apply the expression as a
+# jhosts -R filter *within the group* (intersection), and the expression
+# alone must be a standalone all-nodes query -- per README.jhinno.
+#
+# The mock jhosts below simulates:
+#   group c9A75 = {g1, g2}; group compute-1 = {g3}; no group = {g1,g2,g3}
+#   -R select[mem>1000] keeps {g1, g3}
+# ---------------------------------------------------------------------------
+setup_mock_jhosts() {
+    cat > "$MOCKBIN/jhosts" <<'MOCK'
+#!/bin/bash
+filter="no"
+group=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -R) filter="yes" ;;
+        -w) ;;
+        *)  if [ "$filter" = "no" ] && [ -z "$group" ]; then group="$1"; fi ;;
+    esac
+    shift
+done
+echo "HOST_NAME       STATUS"
+case "$group" in
+    "")         members="g1 g2 g3" ;;
+    c9A75)      members="g1 g2" ;;
+    compute-1)  members="g3" ;;
+    *)          members="" ;;
+esac
+for m in $members; do
+    if [ "$filter" = "yes" ]; then
+        case "$m" in
+            g1|g3) echo "$m              ok" ;;
+        esac
+    else
+        echo "$m              ok"
+    fi
+done
+exit 0
+MOCK
+    chmod +x "$MOCKBIN/jhosts"
+}
+
+_wcoll_targets() {
+    # Prepend MOCKBIN so the semantics mock serves these queries; the
+    # -F/-j expression must still pass module validation first.
+    PATH="$MOCKBIN:$PATH" pdsh -R exec "$@" -Q true 2>/dev/null \
+        | awk "/-- Target nodes/{getline; print}"
+}
+
+test_expect_success "jhinno: -j group -F expr applies filter inside group" '
+    setup_mock_jhosts
+    targets=$(_wcoll_targets -j c9A75 -F "select[mem>1000]")
+    echo "targets: $targets"
+    # c9A75={g1,g2} ∩ filter-kept {g1,g3} = {g1} only
+    case "$targets" in
+        *g2*) return 1 ;;
+    esac
+    case "$targets" in
+        *g1*) : ;;
+        *) return 1 ;;
+    esac
+'
+
+test_expect_success "jhinno: -j group,expr is intersection not union" '
+    setup_mock_jhosts
+    targets=$(_wcoll_targets -j "c9A75,select[mem>1000]")
+    echo "targets: $targets"
+    case "$targets" in
+        *g2*) return 1 ;;
+    esac
+    case "$targets" in
+        *g1*) : ;;
+        *) return 1 ;;
+    esac
+'
+
+test_expect_success "jhinno: -j expr alone is a standalone all-nodes query" '
+    setup_mock_jhosts
+    targets=$(_wcoll_targets -j "select[mem>1000]")
+    echo "targets: $targets"
+    # filter across all nodes keeps {g1, g3}
+    case "$targets" in
+        *g1*) : ;;
+        *) return 1 ;;
+    esac
+    case "$targets" in
+        *g3*) : ;;
+        *) return 1 ;;
+    esac
+'
+
+test_expect_success "jhinno: JOBS_JOBID=group -F expr applies filter" '
+    setup_mock_jhosts
+    targets=$(PATH="$MOCKBIN:$PATH" JOBS_JOBID=c9A75 \
+        pdsh -R exec -F "select[mem>1000]" -Q true 2>/dev/null \
+        | awk "/-- Target nodes/{getline; print}")
+    echo "targets: $targets"
+    case "$targets" in
+        *g2*) return 1 ;;
+    esac
+    case "$targets" in
+        *g1*) : ;;
+        *) return 1 ;;
+    esac
+'
+
+rm -rf "$MOCKBIN"
 rm -f "$TMPDIR_INJ_MARKER"
 test_done

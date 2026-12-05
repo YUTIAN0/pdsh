@@ -163,9 +163,13 @@ pdsh@host: jhinno: Use either '-j "expression"' OR '-j group -F "expression"', n
 
 **与节点组结合使用：**
 ```bash
-# 来自 c9A75 组的节点 + 筛选
+# 来自 c9A75 组的节点 + 筛选（交集：组内满足表达式的节点）
 pdsh -j "c9A75,select[mem>1000]" hostname
 ```
+
+`-j c9A75 -F "select[...]"` 与 `-j "c9A75,select[...]"` 都是把表达式作为
+`jhosts -R` 过滤器**作用于组内**。单独出现在 `-j` 中的资源请求串
+（如 `-j "select[mem>1000]"`）则是对所有节点的查询。
 
 ### 环境变量
 
@@ -285,6 +289,8 @@ pdsh -j "select[mem>1000] order[rusage:mem] rusage[gpu=2] span[ptile=1]" command
   - -J 选项（取代从未生效过的 --jhinno-include-unknown 长选项；pdsh 的 getopt 不支持长选项）
   - -J 真正过滤 jhosts -w 输出中 STATUS 为 unknown 的主机
   - 冲突检测扩展到 JOBS_JOBID 资源串 + -F 组合
+  - 组 + 过滤真正可用：-F（及 -j 内嵌资源串）会作为 -R 传给 jhosts 的每次组/全集查询，"-j 组 -F 表达式" 得到文档所述的交集
+  - jhosts -w 输出统一由单一解析器处理
 
 - **1.3** - 增强 -j 选项，支持完整资源请求串
   - 支持完整的资源请求串：select、order、rusage、span

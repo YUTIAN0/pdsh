@@ -166,9 +166,15 @@ pdsh@host: jhinno: Use either '-j "expression"' OR '-j group -F "expression"', n
 
 **Combine with node groups:**
 ```bash
-# Nodes from group c9A75 + filter
+# Nodes from group c9A75 + filter (intersection: hosts in the group
+# matching the expression)
 pdsh -j "c9A75,select[mem>1000]" hostname
 ```
+
+Both `-j c9A75 -F "select[...]"` and `-j "c9A75,select[...]"` apply the
+expression as a `jhosts -R` filter *within the group*.  A resource
+request string that appears alone in `-j` (e.g. `-j "select[mem>1000]"`)
+is an all-nodes query.
 
 ### Environment Variables
 
@@ -292,6 +298,10 @@ pdsh -j "select[mem>1000] order[rusage:mem] rusage[gpu=2] span[ptile=1]" command
     long option; pdsh's getopt does not support long options)
   - -J actually filters "unknown" STATUS hosts from jhosts -w output
   - Conflict detection extended to JOBS_JOBID resource string + -F
+  - Group + filter now actually works: -F (and a resource string inside
+    -j) is passed to jhosts as -R for every group/all query, so
+    "-j group -F expr" yields the intersection as documented
+  - Single shared parser for all jhosts -w output paths
 
 - **1.3** - Enhanced -j option with full resource request string support
   - Support for complete resource request strings: select, order, rusage, span
